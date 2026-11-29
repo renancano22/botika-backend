@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Dispensing;
 use App\Models\DispensingItem;
 use App\Models\Medicine;
+use App\Models\Inventory;
 use App\Models\MedicineRequest;
 use App\Models\Notification;
 use App\Models\Resident;
@@ -56,27 +57,34 @@ class DashboardController extends Controller
         $data = ['sections' => $sections];
 
         if ($sections['stock']) {
-            $alerts = $this->inventory->alerts();
+            // Dashboard needs counts, not full alert details or per-request pickup risk calculations.
+            $today = now()->toDateString();
+            $expiryCounts = Inventory::where('quantity', '>', 0)
+                ->selectRaw('SUM(CASE WHEN expiration_date > ? AND expiration_date <= ? THEN 1 ELSE 0 END) AS near_expiry', [$today, InventoryService::nearExpiryCutoff()])
+                ->selectRaw('SUM(CASE WHEN expiration_date <= ? THEN 1 ELSE 0 END) AS expired', [$today])->first();
             // Each medicine counted once, by its status worked out from the quantity of its non-expired batches.
             $status = Medicine::withAvailableStock()->get()->countBy(fn (Medicine $m) => $m->status((int) ($m->available_stock ?? 0)));
             $counts += [
-                'medicines' => Medicine::count(),
+                'medicines' => $status->sum(),
                 'available' => $status['available'] ?? 0,
                 'low_stock' => $status['low_stock'] ?? 0,
                 'out_of_stock' => $status['out_of_stock'] ?? 0,
                 'unrecorded' => $status['unrecorded'] ?? 0, // stock not recorded yet
-                'near_expiry' => $alerts['near_expiry']->count(), // batches with stock left
-                'expired' => $alerts['expired']->count(),
+                'near_expiry' => (int) $expiryCounts->near_expiry, // batches with stock left
+                'expired' => (int) $expiryCounts->expired,
             ];
         }
 
         if ($sections['requests']) {
+            $requestCounts = MedicineRequest::query()->whereIn('status', ['pending', 'approved'])
+                ->selectRaw('request_type, status, COUNT(*) AS total')->groupBy('request_type', 'status')
+                ->get()->mapWithKeys(fn ($row) => [$row->request_type . ':' . $row->status => (int) $row->total]);
             $counts += [
-                'pending_requests' => MedicineRequest::where('request_type', 'medicine')->where('status', 'pending')->count(),
-                'approved_to_dispense' => MedicineRequest::where('request_type', 'medicine')->where('status', 'approved')->count(),
+                'pending_requests' => $requestCounts['medicine:pending'] ?? 0,
+                'approved_to_dispense' => $requestCounts['medicine:approved'] ?? 0,
             ];
             if ($isAdmin) { // restock requests are reviewed by the administrator
-                $counts['pending_restock'] = MedicineRequest::where('request_type', 'restock')->where('status', 'pending')->count();
+                $counts['pending_restock'] = $requestCounts['restock:pending'] ?? 0;
             }
             // Approved medicine requests waiting to be claimed: whose they are and until when (oldest deadline first).
             $data['ready_for_pickup'] = MedicineRequest::with([

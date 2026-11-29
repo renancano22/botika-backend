@@ -14,8 +14,9 @@ class Notification extends Model
     protected $primaryKey = 'notification_id';
     public $timestamps = false;
 
-    protected $fillable = ['resident_id', 'request_id', 'type', 'message', 'channel', 'status', 'sent_at', 'read_at'];
-    protected $casts = ['sent_at' => 'datetime', 'read_at' => 'datetime'];
+    protected $fillable = ['resident_id', 'request_id', 'type', 'message', 'channel', 'status', 'sent_at', 'read_at', 'sms_recipient', 'sms_batch_id'];
+    protected $hidden = ['sms_recipient', 'sms_batch_id'];
+    protected $casts = ['sent_at' => 'datetime', 'read_at' => 'datetime', 'sms_recipient' => 'encrypted'];
 
     public function resident(): BelongsTo
     {

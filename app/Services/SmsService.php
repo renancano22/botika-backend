@@ -2,10 +2,16 @@
 
 namespace App\Services;
 
+use App\Jobs\SendSmsNotifications;
 use App\Models\Notification;
 use App\Models\Resident;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Str;
 use Throwable;
 
 /** Notification System (DFD Process 4.0): SMS through the configured provider. */
@@ -32,6 +38,20 @@ class SmsService
             ]);
         }
 
+        if (config('sms.queue_enabled') && $this->ready()) {
+            return DB::transaction(function () use ($resident, $message, $requestId, $type) {
+                $notification = Notification::create([
+                    'resident_id' => $resident->resident_id, 'request_id' => $requestId,
+                    'type' => $type, 'message' => $message, 'channel' => 'sms',
+                    'status' => 'queued', 'sent_at' => now(),
+                    // Snapshot the destination: a profile edit must not redirect an already queued message.
+                    'sms_recipient' => $resident->contact_no,
+                ]);
+                Bus::dispatch(new SendSmsNotifications([$notification->notification_id]));
+                return $notification;
+            });
+        }
+
         $status = $this->send($resident->contact_no, $message);
 
         return Notification::create([
@@ -43,6 +63,72 @@ class SmsService
             'status' => $status,
             'sent_at' => now(),
         ]);
+    }
+
+    /** Save an announcement in one insert, then send it in batches outside the web request. */
+    public function notifyMany(Collection $residents, string $message, string $type): Collection
+    {
+        if (! config('sms.queue_enabled')) {
+            return $residents->map(fn (Resident $resident) => $this->notify($resident, $message, null, $type));
+        }
+        if ($residents->isEmpty()) return collect();
+
+        return DB::transaction(function () use ($residents, $message, $type) {
+            $batch = (string) Str::uuid();
+            $ready = $this->ready();
+            $created = now();
+            $rows = $residents->map(fn (Resident $resident) => [
+                'resident_id' => $resident->resident_id, 'request_id' => null, 'type' => $type,
+                'message' => $message, 'channel' => filled($resident->contact_no) ? 'sms' : 'none',
+                'status' => filled($resident->contact_no) && $ready ? 'queued' : 'logged',
+                'sent_at' => $created, 'sms_batch_id' => $batch,
+                'sms_recipient' => filled($resident->contact_no) && $ready ? Crypt::encryptString($resident->contact_no) : null,
+            ])->all();
+            foreach (array_chunk($rows, 500) as $chunk) Notification::insert($chunk);
+            $notifications = Notification::where('sms_batch_id', $batch)->get();
+            $batchSize = config('sms.provider') === 'textbee' ? 25 : 1;
+            $queued = $notifications->where('status', 'queued');
+            // Keep shared phone numbers together so an announcement is not sent twice to the same SIM.
+            $groups = $batchSize > 1
+                ? $queued->groupBy(fn ($n) => $this->normalizeNumber($n->sms_recipient) ?? 'invalid-' . $n->notification_id)
+                : $queued->map(fn ($n) => collect([$n]));
+            foreach ($groups->chunk($batchSize) as $chunk) {
+                $ids = $chunk->flatMap(fn ($group) => $group->pluck('notification_id'))->values()->all();
+                Bus::dispatch(new SendSmsNotifications($ids));
+            }
+            return $notifications;
+        });
+    }
+
+    /** Only the worker calls this. Row locks prevent duplicate jobs from claiming the same SMS. */
+    public function deliverNotifications(array $ids): void
+    {
+        $notifications = DB::transaction(function () use ($ids) {
+            $rows = Notification::whereIn('notification_id', $ids)->where('status', 'queued')
+                ->orderBy('notification_id')->lockForUpdate()->get();
+            Notification::whereIn('notification_id', $rows->modelKeys())->update(['status' => 'sending']);
+            return $rows;
+        });
+
+        foreach ($notifications->groupBy('message') as $group) {
+            $valid = $group->filter(function (Notification $notification) {
+                if ($this->normalizeNumber((string) $notification->sms_recipient) !== null) return true;
+                $notification->update(['status' => 'failed', 'sms_recipient' => null]);
+                return false;
+            });
+            if ($valid->isEmpty()) continue;
+
+            if (config('sms.provider') === 'textbee') {
+                $numbers = $valid->map(fn ($n) => '+' . $this->normalizeNumber($n->sms_recipient))->unique()->values()->all();
+                $status = $this->ready() ? $this->sendTextbee($numbers, $valid->first()->message) : 'failed';
+                Notification::whereIn('notification_id', $valid->modelKeys())->update(['status' => $status, 'sms_recipient' => null]);
+            } else {
+                foreach ($valid as $notification) {
+                    $status = $this->send($notification->sms_recipient, $notification->message);
+                    $notification->update(['status' => $status === 'logged' ? 'failed' : $status, 'sms_recipient' => null]);
+                }
+            }
+        }
     }
 
     /**
@@ -90,20 +176,31 @@ class SmsService
             return 'logged';
         }
 
-        // Send to one Philippine mobile only, never a comma-separated recipient list.
-        $number = preg_replace('/[\s()\-]/', '', $number);
-        if (preg_match('/^09\d{9}$/', $number)) $number = '63' . substr($number, 1);
-        elseif (preg_match('/^9\d{9}$/', $number)) $number = '63' . $number;
-        elseif (preg_match('/^\+639\d{9}$/', $number)) $number = substr($number, 1);
-        if (! preg_match('/^639\d{9}$/', $number)) {
+        $number = $this->normalizeNumber($number);
+        if ($number === null) {
             Log::warning('SMS not sent: invalid Philippine mobile number.');
             return 'failed';
         }
 
         if (config('sms.provider') === 'textbee') {
-            return $this->sendTextbee($number, $message);
+            return $this->sendTextbee(['+' . $number], $message);
         }
 
+        return $this->sendSemaphore($number, $message);
+    }
+
+    private function normalizeNumber(string $number): ?string
+    {
+        // Accept one Philippine mobile only, never a comma-separated recipient list.
+        $number = preg_replace('/[\s()\-]/', '', $number);
+        if (preg_match('/^09\d{9}$/', $number)) $number = '63' . substr($number, 1);
+        elseif (preg_match('/^9\d{9}$/', $number)) $number = '63' . $number;
+        elseif (preg_match('/^\+639\d{9}$/', $number)) $number = substr($number, 1);
+        return preg_match('/^639\d{9}$/', $number) ? $number : null;
+    }
+
+    private function sendSemaphore(string $number, string $message): string
+    {
         try {
             $apiKey = trim((string) config('sms.semaphore.api_key'));
             $payload = ['apikey' => $apiKey, 'number' => $number, 'message' => $message];
@@ -130,11 +227,11 @@ class SmsService
         return 'failed';
     }
 
-    protected function sendTextbee(string $number, string $message): string
+    protected function sendTextbee(array $numbers, string $message): string
     {
         $payload = [
             'deviceId' => trim((string) config('sms.textbee.device_id')),
-            'recipients' => ['+' . $number],
+            'recipients' => $numbers,
             'message' => $message,
         ];
         $slot = config('sms.textbee.sim_slot_index');
@@ -153,8 +250,8 @@ class SmsService
             $data = $response->json('data');
             $accepted = is_array($data) && (
                 (($data['success'] ?? null) === true && ! empty($data['smsBatchId'])
-                    && ($data['recipientCount'] ?? null) === 1)
-                || (($data['successCount'] ?? null) === 1 && ($data['failureCount'] ?? null) === 0
+                    && ($data['recipientCount'] ?? null) === count($numbers))
+                || (($data['successCount'] ?? null) === count($numbers) && ($data['failureCount'] ?? null) === 0
                     && ($data['success'] ?? true) !== false)
             );
             // Existing status "sent" means API acceptance, not confirmed handset delivery.

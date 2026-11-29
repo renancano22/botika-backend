@@ -5,6 +5,8 @@
 | Keep credentials on the backend only. Missing credentials log instead of sending.
 */
 return [
+    // Docker runs a database queue worker in the existing web service.
+    'queue_enabled' => env('SMS_QUEUE_ENABLED', true),
     'provider' => env('SMS_PROVIDER', 'semaphore'),
     'textbee' => [
         'api_key' => env('TEXTBEE_API_KEY'),

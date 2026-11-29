@@ -46,7 +46,7 @@ class NotificationController extends Controller
                     ->when(! $resident, fn ($x) => $x->orWhereHas('resident', fn ($r) => $r
                         ->where('name', 'like', Listing::like($search))->orWhere('contact_no', 'like', Listing::like($search))))))
                 ->when($status === 'app', fn ($q) => $q->where('channel', 'app'))
-                ->when(in_array($status, ['sent', 'failed', 'logged'], true), fn ($q) => $q->where('channel', '!=', 'app')->where('status', $status));
+                ->when(in_array($status, ['sent', 'failed', 'logged', 'queued', 'sending'], true), fn ($q) => $q->where('channel', '!=', 'app')->where('status', $status));
             Listing::dateRange($query, $request, 'sent_at');
             $dir = Listing::sort($request, ['newest', 'oldest']) === 'oldest' ? 'asc' : 'desc';
 
@@ -130,13 +130,14 @@ class NotificationController extends Controller
         $text = $label ? "BulanBotikaCare ({$label}): {$data['message']}" : "BulanBotikaCare: {$data['message']}";
         $type = $category === 'general' ? 'announcement' : $category;
 
-        $results = $residents->map(fn (Resident $r) => $this->sms->notify($r, $text, null, $type));
+        $results = $this->sms->notifyMany($residents, $text, $type);
 
         return [
             'total' => $results->count(),
             'sent' => $results->where('status', 'sent')->count(),
             'failed' => $results->where('status', 'failed')->count(),
             'logged' => $results->where('status', 'logged')->count(),
+            'queued' => $results->where('status', 'queued')->count(),
         ];
     }
 }

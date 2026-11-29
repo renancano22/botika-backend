@@ -35,3 +35,15 @@ Philippine mobile numbers may be entered as 09xxxxxxxxx, 9xxxxxxxxx, 639xxxxxxxx
 The existing application status sent means accepted by the SMS API, not confirmed delivery to the recipient. For textbee, check final delivery in its dashboard and on the receiving phone. Offline phones can leave accepted messages queued. Check battery restrictions, SMS permission, SIM selection, signal, load/promo and free-plan quota when delivery is delayed.
 
 References: https://textbee.dev/docs/api-reference and https://textbee.dev/pricing
+
+## Background sending and performance
+
+Ordinary notifications now use the database queue by default (SMS_QUEUE_ENABLED=true). Request reviews, dispensing, and announcements save the in-app notification and a durable SMS job before returning. Password reset codes and temporary passwords still wait for provider acceptance, so an account is not reported ready before its credentials can be sent.
+
+The Docker startup runs Apache and a supervised SMS worker in the same Render web service. No additional paid worker is required. It polls the existing database queue every two seconds, restarts if it exits, and processes only the sms queue. A fresh deployment runs the new notification migration before the worker starts. The queue payload contains notification IDs only; queued recipient snapshots are encrypted and cleared after processing. Workers do not automatically retry an ambiguous send.
+
+For local development outside Docker, run `php artisan queue:work database --queue=sms --sleep=2 --tries=1 --timeout=20` alongside the web server, or set SMS_QUEUE_ENABLED=false to retain synchronous sending. Never enable the queue without a running worker. Queued rows are not proof of SMS API acceptance; Sending means a worker claimed the job, and Sent retains the existing meaning of API acceptance rather than handset delivery. Old failed/logged notifications are not automatically re-sent.
+
+Announcements are submitted to textbee in batches of up to 25 unique phone numbers rather than one HTTP request for each resident. Every resident retains an in-app record. Invalid destinations fail without a provider call. Password and medical notification contents are never placed in the queue payload or provider error logs.
+
+The free Render service may still take about a minute to wake after inactivity. A background database queue does not prevent Render from sleeping: pending jobs resume when the service wakes. textbee also sends through one Android phone and its carrier, so phone connectivity, signal, SIM load, send delay, and provider quota still affect delivery. These changes improve application response time but do not guarantee immediate handset delivery.

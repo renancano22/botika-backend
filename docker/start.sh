@@ -20,4 +20,5 @@ php artisan config:cache
 # Applies only NEW database changes. Existing data is kept (never migrate:fresh here).
 php artisan migrate --force
 
-exec apache2-foreground
+# One supervised worker shares this web service; no separate paid worker is needed.
+exec /usr/bin/supervisord -c /etc/supervisor/conf.d/botika.conf
