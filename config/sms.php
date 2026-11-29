@@ -1,11 +1,18 @@
 <?php
 
 /*
-| SMS notification settings (Semaphore - https://semaphore.co).
-| If SEMAPHORE_API_KEY is empty, messages are written to storage/logs/laravel.log
-| and saved with status "logged" instead of being sent.
+| Choose one SMS provider. There is no automatic fallback or retry.
+| Keep credentials on the backend only. Missing credentials log instead of sending.
 */
 return [
+    'provider' => env('SMS_PROVIDER', 'semaphore'),
+    'textbee' => [
+        'api_key' => env('TEXTBEE_API_KEY'),
+        'device_id' => env('TEXTBEE_DEVICE_ID'),
+        'url' => env('TEXTBEE_URL', 'https://api.textbee.dev/api/v1/gateway'),
+        // Optional, zero-based: 0 = SIM 1, 1 = SIM 2. Empty uses the phone's preferred SIM.
+        'sim_slot_index' => env('TEXTBEE_SIM_SLOT_INDEX'),
+    ],
     'semaphore' => [
         'api_key' => env('SEMAPHORE_API_KEY'),
         'sender_name' => env('SEMAPHORE_SENDER_NAME'),

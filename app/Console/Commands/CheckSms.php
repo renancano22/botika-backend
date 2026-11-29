@@ -9,10 +9,17 @@ use Throwable;
 class CheckSms extends Command
 {
     protected $signature = 'botika:sms-check';
-    protected $description = 'Check Semaphore credentials, credits and active sender names without sending an SMS';
+    protected $description = 'Check the selected SMS provider without sending an SMS';
 
     public function handle(): int
     {
+        if (config('sms.provider') === 'textbee') {
+            return $this->checkTextbee();
+        }
+        if (config('sms.provider') !== 'semaphore') {
+            $this->error('Unknown SMS_PROVIDER. Choose textbee or semaphore.');
+            return self::FAILURE;
+        }
         $key = trim((string) config('sms.semaphore.api_key'));
         if ($key === '') {
             $this->error('SEMAPHORE_API_KEY is missing. Set it in the backend environment, then rebuild cached configuration.');
@@ -54,6 +61,34 @@ class CheckSms extends Command
             return self::SUCCESS;
         } catch (Throwable) {
             $this->error('Cannot connect to Semaphore. Check backend HTTPS access and retry.');
+            return self::FAILURE;
+        }
+    }
+
+    private function checkTextbee(): int
+    {
+        $key = trim((string) config('sms.textbee.api_key'));
+        $device = trim((string) config('sms.textbee.device_id'));
+        if ($key === '' || $device === '') {
+            $this->error('TEXTBEE_API_KEY and TEXTBEE_DEVICE_ID are required in the backend environment.');
+            return self::FAILURE;
+        }
+        try {
+            $response = Http::withHeaders(['x-api-key' => $key])->acceptJson()->timeout(10)
+                ->get(rtrim((string) config('sms.textbee.url'), '/') . '/devices/' . rawurlencode($device));
+            if (! $response->successful() || $response->json('data._id') !== $device) {
+                $this->error('Textbee device check failed. Check the key and device ID in the dashboard.');
+                return self::FAILURE;
+            }
+            if ($response->json('data.enabled') !== true || $response->json('data.apiKeyRevoked') === true) {
+                $this->error('The textbee device is disabled or its phone API key was revoked. Reconnect it in the app.');
+                return self::FAILURE;
+            }
+            $this->info('Textbee credentials and enabled device verified. No SMS was sent.');
+            $this->line('Keep the phone online with SMS permission and an active SMS promo. A real recipient test is still needed to verify delivery.');
+            return self::SUCCESS;
+        } catch (Throwable) {
+            $this->error('Cannot connect to textbee. Check backend HTTPS access and retry.');
             return self::FAILURE;
         }
     }

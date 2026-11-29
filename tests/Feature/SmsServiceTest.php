@@ -13,7 +13,7 @@ class SmsServiceTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        config(['sms.semaphore.api_key' => 'fake-key', 'sms.semaphore.sender_name' => 'Botika']);
+        config(['sms.provider' => 'semaphore', 'sms.semaphore.api_key' => 'fake-key', 'sms.semaphore.sender_name' => 'Botika']);
         Http::preventStrayRequests();
     }
 

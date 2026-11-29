@@ -8,7 +8,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
-/** Notification System (DFD Process 4.0): SMS to residents through the Semaphore SMS API. */
+/** Notification System (DFD Process 4.0): SMS through the configured provider. */
 class SmsService
 {
     /**
@@ -71,19 +71,22 @@ class SmsService
         return $this->send($number, $message, $secret);
     }
 
-    /** SMS can really be sent (a Semaphore API key is set). */
+    /** Credentials are configured; this does not prove connectivity or delivery. */
     public function ready(): bool
     {
-        return trim((string) config('sms.semaphore.api_key')) !== '';
+        return match (config('sms.provider')) {
+            'textbee' => trim((string) config('sms.textbee.api_key')) !== ''
+                && trim((string) config('sms.textbee.device_id')) !== '',
+            'semaphore' => trim((string) config('sms.semaphore.api_key')) !== '',
+            default => false,
+        };
     }
 
     /** @return string sent | failed | logged */
     protected function send(string $number, string $message, bool $secret = false): string
     {
-        $apiKey = trim((string) config('sms.semaphore.api_key'));
-
-        if (empty($apiKey)) {
-            Log::info("[SMS not sent - no SEMAPHORE_API_KEY] to {$number}: " . ($secret ? '(message hidden: it contains a password)' : $message));
+        if (! $this->ready()) {
+            Log::info('SMS not sent: selected provider is not configured.');
             return 'logged';
         }
 
@@ -93,11 +96,16 @@ class SmsService
         elseif (preg_match('/^9\d{9}$/', $number)) $number = '63' . $number;
         elseif (preg_match('/^\+639\d{9}$/', $number)) $number = substr($number, 1);
         if (! preg_match('/^639\d{9}$/', $number)) {
-            Log::warning('Semaphore SMS not sent: invalid Philippine mobile number.');
+            Log::warning('SMS not sent: invalid Philippine mobile number.');
             return 'failed';
         }
 
+        if (config('sms.provider') === 'textbee') {
+            return $this->sendTextbee($number, $message);
+        }
+
         try {
+            $apiKey = trim((string) config('sms.semaphore.api_key'));
             $payload = ['apikey' => $apiKey, 'number' => $number, 'message' => $message];
             if ($sender = trim((string) config('sms.semaphore.sender_name'))) {
                 $payload['sendername'] = $sender;
@@ -117,6 +125,49 @@ class SmsService
             Log::warning('Semaphore SMS rejected.', ['http_status' => $response->status()]);
         } catch (Throwable $e) {
             Log::warning('Semaphore SMS connection failed.', ['exception' => get_class($e)]);
+        }
+
+        return 'failed';
+    }
+
+    protected function sendTextbee(string $number, string $message): string
+    {
+        $payload = [
+            'deviceId' => trim((string) config('sms.textbee.device_id')),
+            'recipients' => ['+' . $number],
+            'message' => $message,
+        ];
+        $slot = config('sms.textbee.sim_slot_index');
+        if ($slot !== null && $slot !== '') {
+            if (filter_var($slot, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => 7]]) === false) {
+                Log::warning('Textbee SMS not sent: invalid SIM slot configuration.');
+                return 'failed';
+            }
+            $payload['simSlotIndex'] = (int) $slot;
+        }
+
+        try {
+            $response = Http::withHeaders(['x-api-key' => trim((string) config('sms.textbee.api_key'))])
+                ->acceptJson()->asJson()->timeout(10)
+                ->post(rtrim((string) config('sms.textbee.url'), '/') . '/send-sms', $payload);
+            $data = $response->json('data');
+            $accepted = is_array($data) && (
+                (($data['success'] ?? null) === true && ! empty($data['smsBatchId'])
+                    && ($data['recipientCount'] ?? null) === 1)
+                || (($data['successCount'] ?? null) === 1 && ($data['failureCount'] ?? null) === 0
+                    && ($data['success'] ?? true) !== false)
+            );
+            // Existing status "sent" means API acceptance, not confirmed handset delivery.
+            if ($response->successful() && $accepted) {
+                if (! empty($data['warning'])) {
+                    Log::warning('Textbee accepted SMS with a device warning. Check the phone permissions and dashboard.');
+                }
+                return 'sent';
+            }
+            // Never log the response body: it can echo the key, password, number or message.
+            Log::warning('Textbee SMS rejected.', ['http_status' => $response->status()]);
+        } catch (Throwable $e) {
+            Log::warning('Textbee SMS connection failed.', ['exception' => get_class($e)]);
         }
 
         return 'failed';
